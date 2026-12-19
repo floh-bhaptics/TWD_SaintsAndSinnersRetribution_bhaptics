@@ -17,6 +17,9 @@ $modFiles = @(
     "$repo\lib\bhaptics_wrapper.dll"
 )
 
+# UE4SS needs this file to start in this game
+$signature = "$repo\ue4ss\UE4SS_Signatures\StaticConstructObject.lua"
+
 # -- 1) Deploy into the game --------------------------------------------------
 
 if (Test-Path "$GameWin64\TWD-Win64-Shipping.exe") {
@@ -24,6 +27,20 @@ if (Test-Path "$GameWin64\TWD-Win64-Shipping.exe") {
     New-Item -ItemType Directory -Force $modDir | Out-Null
     Copy-Item $modFiles $modDir -Force
     Write-Host "Deployed to $modDir"
+
+    New-Item -ItemType Directory -Force "$GameWin64\UE4SS_Signatures" | Out-Null
+    Copy-Item $signature "$GameWin64\UE4SS_Signatures\" -Force
+
+    # UE4SS detects Unreal 4.26, but the game uses 4.27. With the wrong version it hangs on startup.
+    $ini = "$GameWin64\UE4SS-settings.ini"
+    if (Test-Path $ini) {
+        $text = [IO.File]::ReadAllText($ini)
+        $text = $text -replace '(?m)^MajorVersion *=[^\r\n]*', 'MajorVersion = 4'
+        $text = $text -replace '(?m)^MinorVersion *=[^\r\n]*', 'MinorVersion = 27'
+        [IO.File]::WriteAllText($ini, $text, [Text.Encoding]::UTF8)
+    } else {
+        Write-Warning "UE4SS-settings.ini not found - is UE4SS installed in $GameWin64 ?"
+    }
 
     $modsTxt = "$GameWin64\Mods\mods.txt"
     if (Test-Path $modsTxt) {
@@ -49,11 +66,12 @@ if (Test-Path "$GameWin64\TWD-Win64-Shipping.exe") {
 $releaseDir = "$repo\release"
 $stage      = "$releaseDir\stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force "$stage\scripts", "$stage\lib" | Out-Null
+New-Item -ItemType Directory -Force "$stage\scripts", "$stage\lib", "$stage\ue4ss\UE4SS_Signatures" | Out-Null
 
 Copy-Item "$repo\scripts\main.lua"         "$stage\scripts\"
 Copy-Item "$repo\lib\bhaptics_library.dll" "$stage\lib\"
 Copy-Item "$repo\lib\bhaptics_wrapper.dll" "$stage\lib\"
+Copy-Item $signature                       "$stage\ue4ss\UE4SS_Signatures\"
 Copy-Item "$repo\Install.bat"              "$stage\"
 Copy-Item "$repo\README.md"                "$stage\"
 

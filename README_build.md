@@ -26,6 +26,8 @@ Information for developers. To install the mod, see [README.md](README.md).
 
 Open `TWD_SaintsAndSinnersRetribution_bhaptics.sln` in Visual Studio and build the `Deploy|x64` configuration. This runs `build\deploy.ps1`, which
 - copies `scripts\main.lua` and the DLLs into the game's `Mods\TWD_SaintsAndSinnersRetribution_bhaptics\Scripts\` folder (path set in `GameWin64` in the `.vcxproj`)
+- copies `StaticConstructObject.lua` into the game's `UE4SS_Signatures\` folder
+- sets the engine version in `UE4SS-settings.ini` to 4.27
 - adds the mod to `mods.txt` if needed
 - creates `release\TWD_SaintsAndSinnersRetribution_bhaptics.zip`
 
@@ -34,6 +36,10 @@ For a release:
 - `DEBUG` has to be `false`
 
 ## Debugging
+
+UE4SS 3.0.1 can't find the function `StaticConstructObject_Internal` in this game by itself and stops with `PS scan timed out`. The file in `ue4ss\UE4SS_Signatures\` fixes that. If the error returns after a game update, the signature in that file has to be updated.
+
+UE4SS also detects Unreal 4.26, but the game uses 4.27. Without the right version in `UE4SS-settings.ini`, the log ends at `Adding GUObjectArray listeners` and no mods are loaded.
 
 With `DEBUG = true`, every hook registration and every effect is written to `Win64\UE4SS.log`.
 
