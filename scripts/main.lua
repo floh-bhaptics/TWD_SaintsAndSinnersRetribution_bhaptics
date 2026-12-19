@@ -2,24 +2,27 @@
 -- UE4SS Lua mod for The Walking Dead: Saints & Sinners - Chapter 2: Retribution
 -- Triggers haptic feedback on bHaptics devices via bhaptics_wrapper.dll
 --
--- The hooks and effect choices come from Astienth's original mod
+-- Based on Astienth's original mod, who found the blueprint hooks
 -- (https://github.com/Astienth/TWDSS_Retribution_bhaptics_protube).
--- This version talks to the bHaptics SDK directly instead of sending UDP
--- messages to a separate Python server, and it registers the hooks only once
--- the game has loaded the blueprints.
+-- Health, grabs, holsters etc. are read from the player, in the same way as in
+-- TWD_SaintsAndSinners_bhaptics, the mod for the first game.
 
 local APP_ID  = "6b26f508454db579824c80ce"
 local API_KEY = "XYmlSXScQs7H55qUS76D"
 
-local MOD_VERSION      = "0.1.0"  -- keep in sync with the release tag (v0.1.0)
+local MOD_VERSION      = "0.2.0"  -- keep in sync with the release tag (v0.2.0)
 local MOD_TAG          = "[TWD_Retribution_bhaptics] "
 local DEBUG            = true     -- true: log every hook and effect. Set to false for a release!
 
 local POLL_INTERVAL_MS = 2000   -- how often we look for the player / newly loaded blueprints
-local HEARTBEAT_MS     = 1000   -- low-health heartbeat interval
+local STATUS_MS        = 100    -- how often health, grabs, holsters etc. are checked
 local CHAINSAW_MS      = 200    -- chainsaw vibration interval
+local HEARTBEAT_MS     = 1000   -- low-health heartbeat interval
+local WINDED_MS        = 1500   -- heavy breathing interval while exhausted
+local SETTLE_MS        = 3000   -- no status effects right after a level has loaded
 
-local LOW_HEALTH       = 35     -- heartbeat below this health value (Astien's value)
+local LOW_HEALTH       = 0.35   -- heartbeat below this share of the maximum health
+local MIN_CHANGE       = 0.01   -- smaller health changes are ignored (share of the maximum)
 local RECOIL_OFF_HAND  = 0.6    -- recoil intensity on the supporting hand
 local CHAINSAW_IDLE    = 0.4    -- motor running
 local CHAINSAW_CUTTING = 1.0    -- throttle pressed
@@ -65,7 +68,7 @@ local function Effect(eventName, intensity, angleX)
     end
 end
 
--- Skipped while the same event is still running, like in Astien's server
+-- Skipped while the same event is still running
 local function EffectOnce(eventName, intensity, angleX)
     if bhaptics.is_playing_by_event_id(eventName) then return end
     Effect(eventName, intensity, angleX)
@@ -129,6 +132,15 @@ local function Prop(obj, name)
     return nil
 end
 
+-- Number or boolean from calling a function on an object, nil if that fails
+local function Call(obj, name, ...)
+    local args = { ... }
+    local ran, value = pcall(function() return obj[name](obj, table.unpack(args)) end)
+    if ran then return value end
+    LogOnce("Could not call " .. name .. ": " .. tostring(value))
+    return nil
+end
+
 -- Full path of an object without the class name in front
 local function PathOf(obj)
     if not IsValid(obj) then return nil end
@@ -141,17 +153,33 @@ end
 -- Only object paths are kept between frames, never the objects themselves: a
 -- stale object reference can crash the game after a level change.
 
-local playerPath       = nil
-local health           = nil    -- last value from OnHealthUpdated, nil = not known yet
-local lastDamageId     = nil
-local bandageCount     = 0
+local playerPath   = nil
+local playerSince  = 0
+local health       = nil    -- share of the maximum health (0..1), nil = not known yet
+local dead         = false
+local lastDamageId = nil
+local grabs        = {}     -- grapple location -> time of the last hold effect
+local carried      = {}     -- holster name -> true/false, nil = not known yet
+local slotItems    = {}     -- holster slot -> path of the item that was last in it
+local slotEmptied  = {}     -- holster slot -> time when it was found empty
+local bandageCount = 0
+local lastConsume  = -10000
 local chainsawPath     = nil    -- chainsaw with a running motor
 local chainsawThrottle = false
+
+local function NowMs()
+    return os.clock() * 1000
+end
 
 local function Player()
     if playerPath == nil then return nil end
     local player = StaticFindObject(playerPath)
     return IsValid(player) and player or nil
+end
+
+-- While a level loads, the game fills holsters and sets the health
+local function Settled()
+    return NowMs() - playerSince > SETTLE_MS
 end
 
 -- ─── Hands ────────────────────────────────────────────────────────────────────
@@ -183,7 +211,7 @@ local function HoldingSides(item)
     return primary, secondary
 end
 
--- ─── Damage direction ─────────────────────────────────────────────────────────
+-- ─── Damage ───────────────────────────────────────────────────────────────────
 
 local function Location(actor)
     local v = actor:K2_GetActorLocation()
@@ -199,84 +227,231 @@ local function PlayerYaw(player)
     return player:K2_GetActorRotation().Yaw
 end
 
--- bHaptics angle (0..360) of whoever damaged the player last, nil if unknown.
--- The game keeps the last damage in RepDamageTakenData.
-local function DamageAngle(player)
-    local ran, result = pcall(function()
+-- What the game knows about the last damage (RepDamageTakenData):
+-- returns angle (0..360, nil if unknown), kind ("explosion", "bullet" or nil)
+local function LastDamage(player)
+    local angle, kind
+    local ran, err = pcall(function()
         local data = player.RepDamageTakenData
         local id = tostring(data.DamageID) .. "/" .. tostring(data.Timestamp)
-        if id == lastDamageId then return nil end   -- still the previous hit
+        if id == lastDamageId then return end   -- still the previous hit
         lastDamageId = id
 
-        local source = Prop(data, "InstigatorPawn") or Prop(data, "DamageCauser")
-        if source == nil or PathOf(source) == playerPath then return nil end
+        local causer = Prop(data, "DamageCauser")
+        local typeName = PathOf(Prop(data, "DamageTypeClass")) or "unknown"
+        Debug("Damage type %s, causer %s", typeName, PathOf(causer) or "unknown")
+        local short = (typeName:match("[^./]+$") or typeName):lower()
+        if data.bRadialDamage == true or short:find("explo") then
+            kind = "explosion"
+        elseif short:find("bullet") or short:find("firearm") or short:find("gun") or short:find("ballistic") then
+            kind = "bullet"
+        end
+
+        -- An explosion comes from the grenade, not from whoever threw it
+        local pawn = Prop(data, "InstigatorPawn")
+        local source = pawn or causer
+        if kind == "explosion" then source = causer or pawn end
+        if source == nil or PathOf(source) == playerPath then return end
         local px, py = Location(player)
         local sx, sy = Location(source)
-        if px == sx and py == sy then return nil end
+        if px == sx and py == sy then return end
         local delta = math.deg(math.atan(sy - py, sx - px)) - PlayerYaw(player)
-        return (360 - delta) % 360
+        angle = (360 - delta) % 360
     end)
-    if not ran then
-        LogOnce("Could not read the damage direction: " .. tostring(result))
-        return nil
+    if not ran then LogOnce("Could not read the damage data: " .. tostring(err)) end
+    return angle, kind
+end
+
+local function OnDamage(player, amount)
+    local angle, kind = LastDamage(player)
+    local intensity = math.max(0.5, math.min(1.0, 0.5 + amount * 2))
+    Debug("Damage %.0f %%, %s, direction %s", amount * 100, kind or "other", angle and "known" or "unknown")
+    if kind == "explosion" then
+        EffectOnce("explosionbelly", intensity, angle)
+    elseif kind == "bullet" then
+        EffectOnce("bullethit", intensity, angle)
+    else
+        -- Bites hurt continuously, and the grab itself is already felt
+        EffectOnce("impact", next(grabs) and intensity * 0.5 or intensity, angle)
     end
-    return result
+    EffectOnce("explosionface")   -- visor
 end
 
--- ─── Player callbacks ─────────────────────────────────────────────────────────
+-- ─── Health ───────────────────────────────────────────────────────────────────
 
-local function OnPlayerDamaged(Context)
-    local angle = DamageAngle(Get(Context))
-    if angle == nil then Debug("Damage without a known direction") end
-    EffectOnce("impact", 1.0, angle or 0)
-    EffectOnce("explosionface")
-end
+local function HealthTick(player)
+    local isDead = Call(player, "IsDead") == true
+    if isDead and not dead and Settled() then
+        Effect("death")
+        Effect("explosionface")   -- visor
+    end
+    dead = isDead
 
-local function OnHealthUpdated(Context, PrevHealth, NewHealth)
-    local value = Get(NewHealth)
+    local value = Call(player, "GetHealthValue")
     if type(value) ~= "number" then return end
-    if value ~= health then Debug("Health %.1f", value) end
-    health = value
+    local ran, max = pcall(function() return player.MaxHealth end)
+    if not ran or type(max) ~= "number" or max <= 0 then max = 100 end
+    local new = value / max
+
+    if health == nil then Debug("Health %.2f of %.2f", value, max) end
+    if health == nil or dead or not Settled() then
+        health = new
+    elseif new <= health - MIN_CHANGE then
+        OnDamage(player, health - new)
+        health = new
+    elseif new >= health + MIN_CHANGE then
+        EffectOnce("heal")
+        health = new
+    end
 end
 
-local function OnCharacterDeath()
-    health = 0
-    Effect("death")
-    Effect("explosionface")
+local function HeartbeatTick(player)
+    if dead or health == nil then return end
+    if health > 0 and health < LOW_HEALTH then EffectOnce("heartbeat") end
 end
 
-local function OnLanded()
-    EffectOnce("landafterjump")
+local function WindedTick(player)
+    if not dead and Call(player, "IsWinded") == true then EffectOnce("lungcontraction2") end
 end
 
+-- ─── Walker grabs ─────────────────────────────────────────────────────────────
 -- ETWDCharacterGrappleLocation: where on the player's body the attacker holds on
-local GRAPPLE = {
-    [0] = { "attachknife_l", "attachknife_r", "bladehit", "shotvisor" },   -- Unknown
-    [1] = { "bladehit", "shotvisor" },                                     -- Head
-    [2] = { "attachknife_l" },                                             -- LeftArm
-    [3] = { "attachknife_r" },                                             -- RightArm
-    [4] = { "attachknife_l", "attachknife_r" },                            -- BothArms
-    [5] = { "bladehit", "shotvisor" },                                     -- Neck
-    [6] = { "attachknife_l", "attachknife_r", "bladehit" },                -- Front
-    [7] = { "attachknife_l", "attachknife_r", "bladehit", angle = 180 },   -- Back
-}
 
-local function OnGrapple(action)
-    return function(Context, Attacker, GrappleLocation)
-        local location = Get(GrappleLocation)
-        Debug("Grapple %s, location %s", action, tostring(location))
-        local effects = GRAPPLE[location] or GRAPPLE[0]
-        for _, name in ipairs(effects) do
-            EffectOnce(name, 1.0, effects.angle)
+local GRABS = {
+    [0] = { name = "unknown",   sides = { "l", "r" } },
+    [1] = { name = "head",      sides = { "l", "r" }, head = true },
+    [2] = { name = "left arm",  sides = { "l" },      arms = true },
+    [3] = { name = "right arm", sides = { "r" },      arms = true },
+    [4] = { name = "both arms", sides = { "l", "r" }, arms = true },
+    [5] = { name = "neck",      sides = { "l", "r" }, head = true },
+    [6] = { name = "front",     sides = { "l", "r" } },
+    [7] = { name = "back",      sides = { "l", "r" }, angle = 180 },
+}
+local HOLD_MS = 1100   -- a bit longer than the pattern, which is 1000 ms
+
+local function GrabTick(player)
+    local current = {}
+    local count = Call(player, "GetNumGrappleAttackers")
+    if type(count) == "number" and not dead then
+        for i = 0, count - 1 do
+            local location = Call(player, "GetGrappleAttackerLocation", i)
+            current[GRABS[location] and location or 0] = true
+        end
+    end
+
+    for location in pairs(current) do
+        local grab, now = GRABS[location], NowMs()
+        if grabs[location] == nil then
+            Debug("Grabbed: %s", grab.name)
+            for _, side in ipairs(grab.sides) do
+                if grab.arms then EffectOnce("zombiegrabarm_" .. side) end
+                EffectOnce("zombiegrabvest_" .. side, 1.0, grab.angle)
+            end
+            if grab.head then EffectOnce("shotvisor") end
+            grabs[location] = now
+        elseif grab.arms and now - grabs[location] >= HOLD_MS then
+            for _, side in ipairs(grab.sides) do EffectOnce("zombieholdarm_" .. side) end
+            grabs[location] = now
+        end
+    end
+    for location in pairs(grabs) do
+        if not current[location] then
+            Debug("Released: %s", GRABS[location].name)
+            grabs[location] = nil
         end
     end
 end
 
--- ─── Backpack, food, bandages ─────────────────────────────────────────────────
+-- ─── Backpack, holsters, flashlight, journal ──────────────────────────────────
 
-local function OnBackpackShow()    EffectOnce("backpackretrieve") end
-local function OnBackpackRelease() EffectOnce("backpackstore") end
-local function OnConsumed()        EffectOnce("heal") end
+local function Holding(functionName)
+    return function(player) return Call(player, functionName) end
+end
+
+-- True if an item is in the holster, false once the player has drawn it.
+-- When a level ends, the game empties all holsters as well. Nobody holds those
+-- items, so the second return value says that no effect should play.
+local DRAW_MS = 500     -- how long to wait for the drawn item to arrive in the hand
+
+local function InSlot(slotName)
+    return function(player)
+        local slot = Prop(player, slotName)
+        if slot == nil then return nil end
+        local item = Call(slot, "GetCurrentInventory")
+        -- The holster may still know an item that is already in the hand
+        if IsValid(item) and Call(item, "IsInsideInventory") == true then
+            slotItems[slotName]   = PathOf(item)
+            slotEmptied[slotName] = nil
+            return true
+        end
+
+        local path = slotItems[slotName]
+        if path == nil then return false end   -- was empty before
+        local last = StaticFindObject(path)
+        if IsValid(last) and Call(last, "IsHeldByPlayer") == true then
+            slotItems[slotName] = nil
+            return false
+        end
+        slotEmptied[slotName] = slotEmptied[slotName] or NowMs()
+        if NowMs() - slotEmptied[slotName] < DRAW_MS then return nil end
+        slotItems[slotName] = nil
+        return false, true
+    end
+end
+
+-- on / off: effect when the state changes to true / to false
+local CARRIED = {
+    { name = "backpack",   state = Holding("IsHoldingBackpack"),      on = "backpackretrieve",   off = "backpackstore" },
+    { name = "back",       state = InSlot("BackInventorySlot"),       on = "backpackstore_r",    off = "backpackretrieve_r" },
+    { name = "left hip",   state = InSlot("LeftHipInventorySlot"),    on = "hipholster_l",       off = "hipholster_l" },
+    { name = "right hip",  state = InSlot("RightHipInventorySlot"),   on = "hipholster_r",       off = "hipholster_r" },
+    { name = "flashlight", state = Holding("IsHoldingFlashlight"),    on = "lampout",            off = "lampout" },
+    { name = "journal",    state = Holding("IsHoldingNotebook"),      on = "bookout",            off = "bookout" },
+}
+
+local function CarriedTick(player)
+    for _, entry in ipairs(CARRIED) do
+        local state, silent = entry.state(player)
+        if type(state) == "boolean" then
+            local before = carried[entry.name]
+            carried[entry.name] = state
+            if before ~= nil and before ~= state and not silent and Settled() and not dead then
+                Debug("%s: %s", entry.name, tostring(state))
+                EffectOnce(state and entry.on or entry.off)
+            end
+        end
+    end
+end
+
+-- ─── Food, medicine, bandages ─────────────────────────────────────────────────
+-- Getting healthier is felt through HealthTick, whatever the reason.
+
+local CONSUMABLES = {
+    { "drink", "drinking" }, { "water", "drinking" }, { "soda",  "drinking" }, { "juice", "drinking" },
+    { "beer",  "drinking" }, { "whisk", "drinking" }, { "bourbon", "drinking" }, { "liquor", "drinking" },
+    { "cig",   "smoking"  }, { "smok",  "smoking"  },
+}
+
+local function ConsumeEffect(item)
+    local name = (PathOf(item) or ""):match("[^./]*$"):lower()
+    local effect = "eating"
+    for _, entry in ipairs(CONSUMABLES) do
+        if name:find(entry[1], 1, true) then effect = entry[2] break end
+    end
+    Debug("Consuming %s", name)
+    EffectOnce(effect)
+    lastConsume = NowMs()
+end
+
+local function ConsumeTick(player)
+    local item = Prop(player, "ConsumingItem")
+    if item ~= nil then ConsumeEffect(item) end
+end
+
+-- Only needed if the game doesn't fill ConsumingItem in VR
+local function OnFinishConsume(Context)
+    if NowMs() - lastConsume > 3000 then ConsumeEffect(Get(Context)) end
+end
 
 -- Felt on the hand that winds the bandage, not on the bandaged one
 local function BandagePulse(Context)
@@ -295,9 +470,10 @@ local function OnBandageWinding(Context)
     if bandageCount % BANDAGE_STEP == 0 then BandagePulse(Context) end
 end
 
-local function OnBandageFinished()
-    bandageCount = 0
-    EffectOnce("heal")
+-- ─── Landing ──────────────────────────────────────────────────────────────────
+
+local function OnLanded()
+    if Settled() then EffectOnce("landafterjump") end
 end
 
 -- ─── Weapons ──────────────────────────────────────────────────────────────────
@@ -337,30 +513,34 @@ end
 local function OnThrottlePressed()  chainsawThrottle = true end
 local function OnThrottleReleased() chainsawThrottle = false end
 
+-- Only vibrates on the hands that hold the saw, and stops when it is put away
+local function ChainsawTick()
+    if chainsawPath == nil then return end
+    local saw = StaticFindObject(chainsawPath)
+    if not IsValid(saw) then
+        chainsawPath, chainsawThrottle = nil, false
+        return
+    end
+    local intensity = chainsawThrottle and CHAINSAW_CUTTING or CHAINSAW_IDLE
+    local primary, secondary = HoldingSides(saw)
+    if primary   ~= nil then ArmAndVest(primary,   intensity) end
+    if secondary ~= nil then ArmAndVest(secondary, intensity) end
+end
+
 -- ─── Hook list ────────────────────────────────────────────────────────────────
 -- Blueprint paths from Astien's mod. Each hook is registered as soon as its
--- class is loaded; many weapons only load when they are first needed.
+-- class is loaded; some weapons only load when they are first needed.
 
 local PLAYER  = "/Game/Blueprints/Player/BP_BaseVR3PlayerCharacter.BP_BaseVR3PlayerCharacter_C:"
-local BACKPK  = "/Game/Blueprints/Player/BP_Backpack.BP_Backpack_C:"
 local WEAPONS = "/Game/Blueprints/Interactables/Weapons/"
-local SAW     = WEAPONS .. "Melee/BP_Melee_Chainsaw.BP_Melee_Chainsaw_C:"
 local MELEE   = WEAPONS .. "Melee/BP_Melee_Weapon_Base.BP_Melee_Weapon_Base_C:"
+local SAW     = WEAPONS .. "Melee/BP_Melee_Chainsaw.BP_Melee_Chainsaw_C:"
 local BANDAGE = "/Game/Blueprints/Interactables/Props/BP_Bandages.BP_Bandages_C:"
 local LOOT    = "/Game/Blueprints/Interactables/Loot/"
 
 local HOOKS = {
     -- Player
-    { PLAYER .. "OnPlayerDamaged",             OnPlayerDamaged },
-    { PLAYER .. "OnHealthUpdated",             OnHealthUpdated },
-    { PLAYER .. "OnCharacterDeath",            OnCharacterDeath },
     { PLAYER .. "OnLanded",                    OnLanded },
-    { PLAYER .. "OnGrappleGrabbedByAttacker",  OnGrapple("grabbed") },
-    { PLAYER .. "OnGrappleReleasedByAttacker", OnGrapple("released") },
-
-    -- Backpack
-    { BACKPK .. "OnShow",        OnBackpackShow },
-    { BACKPK .. "OnGripRelease", OnBackpackRelease },
 
     -- Guns
     { WEAPONS .. "45Revolver/BP_45Revolver.BP_45Revolver_C:ModeFiredRound",                         OnGunFired },
@@ -388,11 +568,10 @@ local HOOKS = {
     { SAW .. "ThrottleReleased", OnThrottleReleased },
 
     -- Food, medicine, bandages
-    { LOOT .. "BP_Food_Base.BP_Food_Base_C:FinishConsume",         OnConsumed },
-    { LOOT .. "BP_Medicine_Base.BP_Medicine_Base_C:FinishConsume", OnConsumed },
+    { LOOT .. "BP_Food_Base.BP_Food_Base_C:FinishConsume",         OnFinishConsume },
+    { LOOT .. "BP_Medicine_Base.BP_Medicine_Base_C:FinishConsume", OnFinishConsume },
     { BANDAGE .. "AttachBandage",        OnBandageAttach },
     { BANDAGE .. "UpdateBandageWinding", OnBandageWinding },
-    { BANDAGE .. "FinishBandage",        OnBandageFinished },
 }
 
 -- ─── Deferred hook registration ───────────────────────────────────────────────
@@ -459,10 +638,10 @@ local function UpdatePlayer()
     local path = PathOf(player)
     if path == playerPath then return path ~= nil end
 
-    playerPath   = path
-    health       = nil
-    lastDamageId = nil
-    bandageCount = 0
+    playerPath, playerSince = path, NowMs()
+    health, dead, lastDamageId = nil, false, nil
+    grabs, carried, slotItems, slotEmptied = {}, {}, {}, {}
+    bandageCount, lastConsume = 0, -10000
     chainsawPath, chainsawThrottle = nil, false
     if path == nil then
         Debug("Player gone, waiting for the next one.")
@@ -478,24 +657,17 @@ local function PollTick()
     if UpdatePlayer() then RegisterAvailableHooks() end
 end
 
-local function HeartbeatTick()
-    if health ~= nil and health > 0 and health < LOW_HEALTH and Player() ~= nil then
-        EffectOnce("heartbeat")
+-- Runs ticks that need the player, in the given order (health first, because it
+-- knows whether the player is dead). A failing tick doesn't stop the others.
+local function PlayerTicks(ticks)
+    return function()
+        local player = Player()
+        if player == nil then return end
+        for _, entry in ipairs(ticks) do
+            local ran, err = pcall(entry[2], player)
+            if not ran then LogOnce(entry[1] .. " failed: " .. tostring(err)) end
+        end
     end
-end
-
--- Only vibrates on the hands that hold the saw, and stops when it is put away
-local function ChainsawTick()
-    if chainsawPath == nil then return end
-    local saw = StaticFindObject(chainsawPath)
-    if not IsValid(saw) then
-        chainsawPath, chainsawThrottle = nil, false
-        return
-    end
-    local intensity = chainsawThrottle and CHAINSAW_CUTTING or CHAINSAW_IDLE
-    local primary, secondary = HoldingSides(saw)
-    if primary   ~= nil then ArmAndVest(primary,   intensity) end
-    if secondary ~= nil then ArmAndVest(secondary, intensity) end
 end
 
 local function Loop(name, intervalMs, tick)
@@ -509,7 +681,14 @@ local function Loop(name, intervalMs, tick)
 end
 
 Loop("Poll",      POLL_INTERVAL_MS, PollTick)
-Loop("Heartbeat", HEARTBEAT_MS,     HeartbeatTick)
+Loop("Status",    STATUS_MS,        PlayerTicks({
+    { "Health",  HealthTick },
+    { "Grab",    GrabTick },
+    { "Carried", CarriedTick },
+    { "Consume", ConsumeTick },
+}))
 Loop("Chainsaw",  CHAINSAW_MS,      ChainsawTick)
+Loop("Heartbeat", HEARTBEAT_MS,     PlayerTicks({ { "Heartbeat", HeartbeatTick } }))
+Loop("Winded",    WINDED_MS,        PlayerTicks({ { "Winded", WindedTick } }))
 
 Log("Version " .. MOD_VERSION .. " loaded" .. (DEBUG and " (debug logging on)" or "") .. ", waiting for the player...")

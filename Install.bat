@@ -111,14 +111,10 @@ copy /Y "%~dp0lib\bhaptics_wrapper.dll" "!MOD_DIR!\" > nul
 if not exist "!GAME_DIR!\UE4SS_Signatures" mkdir "!GAME_DIR!\UE4SS_Signatures"
 copy /Y "%~dp0ue4ss\UE4SS_Signatures\StaticConstructObject.lua" "!GAME_DIR!\UE4SS_Signatures\" > nul
 
-:: UE4SS detects Unreal 4.26, but the game uses 4.27. With the wrong version it hangs on startup.
-set "UE4SS_INI=!GAME_DIR!\UE4SS-settings.ini"
-if exist "!UE4SS_INI!" (
-    powershell -NoProfile -Command "$f='!UE4SS_INI!'; $l=(Get-Content $f) -replace 'MajorVersion *=.*','MajorVersion = 4' -replace 'MinorVersion *=.*','MinorVersion = 27'; Set-Content $f $l -Encoding UTF8"
-    echo UE4SS engine version set to 4.27.
-) else (
-    echo WARNING: UE4SS-settings.ini not found, could not set the engine version to 4.27.
-)
+:: Settings that UE4SS needs for this game
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ue4ss\configure_ue4ss.ps1" -GameWin64 "!GAME_DIR!"
+if errorlevel 1 echo WARNING: UE4SS could not be configured, the mod may not work.
+echo.
 
 echo Mod files copied.
 echo.

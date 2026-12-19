@@ -31,6 +31,7 @@
   <ItemGroup>
     <None Include="scripts\main.lua" />
     <None Include="ue4ss\UE4SS_Signatures\StaticConstructObject.lua" />
+    <None Include="ue4ss\configure_ue4ss.ps1" />
     <None Include="build\deploy.ps1" />
     <None Include="Install.bat" />
     <None Include="README.md" />
