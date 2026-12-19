@@ -10,7 +10,7 @@
 local APP_ID  = "6b26f508454db579824c80ce"
 local API_KEY = "XYmlSXScQs7H55qUS76D"
 
-local MOD_VERSION      = "0.2.0"  -- keep in sync with the release tag (v0.2.0)
+local MOD_VERSION      = "1.0.0"  -- keep in sync with the release tag (v0.2.0)
 local MOD_TAG          = "[TWD_Retribution_bhaptics] "
 local DEBUG            = true     -- true: log every hook and effect. Set to false for a release!
 
