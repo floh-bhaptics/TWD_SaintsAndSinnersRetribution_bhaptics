@@ -10,9 +10,9 @@
 local APP_ID  = "6b26f508454db579824c80ce"
 local API_KEY = "XYmlSXScQs7H55qUS76D"
 
-local MOD_VERSION      = "1.0.0"  -- keep in sync with the release tag (v0.2.0)
+local MOD_VERSION      = "1.0.1"  -- keep in sync with the release tag (v0.2.0)
 local MOD_TAG          = "[TWD_Retribution_bhaptics] "
-local DEBUG            = true     -- true: log every hook and effect. Set to false for a release!
+local DEBUG            = false     -- true: log every hook and effect. Set to false for a release!
 
 local POLL_INTERVAL_MS = 2000   -- how often we look for the player / newly loaded blueprints
 local STATUS_MS        = 100    -- how often health, grabs, holsters etc. are checked
